@@ -5,11 +5,14 @@ import androidx.lifecycle.viewModelScope
 import cl.duoc.gestionmovil.network.ClimaApiService
 import cl.duoc.gestionmovil.network.IndicadoresApiService
 import cl.duoc.gestionmovil.network.RetrofitClient
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 
 sealed interface IndicadoresUiState {
     data object Cargando : IndicadoresUiState
@@ -30,31 +33,52 @@ class DashboardViewModel(
     private val _uiState = MutableStateFlow<IndicadoresUiState>(IndicadoresUiState.Cargando)
     val uiState: StateFlow<IndicadoresUiState> = _uiState.asStateFlow()
 
+    private var cargaJob: Job? = null
+
     init {
         cargarIndicadores()
     }
 
     fun cargarIndicadores() {
+        cargaJob?.cancel()
         _uiState.value = IndicadoresUiState.Cargando
-        viewModelScope.launch {
+        cargaJob = viewModelScope.launch {
             try {
-                val indicadoresDeferred = async { indicadoresApi.obtenerIndicadores() }
-                val climaDeferred = async { climaApi.obtenerClimaActual() }
+                val (indicadoresResult, climaResult) = supervisorScope {
+                    val indicadoresDeferred = async {
+                        runCatching { indicadoresApi.obtenerIndicadores() }
+                            .onFailure { if (it is CancellationException) throw it }
+                    }
+                    val climaDeferred = async {
+                        runCatching { climaApi.obtenerClimaActual() }
+                            .onFailure { if (it is CancellationException) throw it }
+                    }
+                    indicadoresDeferred.await() to climaDeferred.await()
+                }
 
-                val indicadores = indicadoresDeferred.await()
-                val clima = climaDeferred.await().currentWeather
+                val indicadores = indicadoresResult.getOrNull()
+                val clima = climaResult.getOrNull()?.currentWeather
 
-                val dolar = indicadores.dolar?.valor?.toString() ?: "N/D"
-                val temp = clima?.temperature?.toString() ?: "N/D"
-                val viento = clima?.windspeed?.toString() ?: "N/D"
-                val desc = interpretarCodigoClima(clima?.weathercode)
+                if (indicadores == null && clima == null) {
+                    val error = indicadoresResult.exceptionOrNull() ?: climaResult.exceptionOrNull()
+                    _uiState.value = IndicadoresUiState.Error(
+                        "No se pudo conectar con los servicios externos (${error?.localizedMessage ?: "sin red"})"
+                    )
+                } else {
+                    val dolar = indicadores?.dolar?.valor?.toString() ?: "N/D"
+                    val temp = clima?.temperature?.toString() ?: "N/D"
+                    val viento = clima?.windspeed?.toString() ?: "N/D"
+                    val desc = interpretarCodigoClima(clima?.weathercode)
 
-                _uiState.value = IndicadoresUiState.Exito(
-                    valorDolar = dolar,
-                    temperatura = temp,
-                    viento = viento,
-                    descripcionClima = desc
-                )
+                    _uiState.value = IndicadoresUiState.Exito(
+                        valorDolar = dolar,
+                        temperatura = temp,
+                        viento = viento,
+                        descripcionClima = desc
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _uiState.value = IndicadoresUiState.Error(
                     "No se pudo conectar con los servicios externos (${e.localizedMessage ?: "sin red"})"
